@@ -667,7 +667,7 @@ async def analyze_case(case_id: str, execute: bool = True):
         from recoverai.domain.policy import PolicyDecisionValue
 
         if not execute:
-            pass # Re-analysis is planning-only
+            pass  # Re-analysis is planning-only
         elif decision.decision in [
             PolicyDecisionValue.APPROVE,
             PolicyDecisionValue.ESCALATE,
