@@ -1,55 +1,48 @@
 # Engineering Design
 
-RecoverAI is architected around a strict separation of concerns between AI-driven intelligence and deterministic financial execution. It is fundamentally a state machine that orchestrates untrusted AI proposals through a rigid financial trust boundary.
+RecoverAI is architected around a strict separation of concerns between AI-assisted intelligence and deterministic financial execution. It is implemented as a modular Python monolith (FastAPI + SQLite) with a React operator console and optional MCP/n8n orchestration.
 
 ## System Boundaries
 
-The system is organized into distinct domain boundaries:
-
-1. **Ingestion & Correlation**: Ingests incoming webhooks, cryptographically verifies them, and correlates them to the correct `RecoveryCase` and `RecoveryAction`.
-2. **Intelligence (AI Boundary)**: Analyzes failure context, extracts features, and generates an `InterventionPlan`. This layer has **no authority**.
-3. **Policy (Trust Boundary)**: The `PolicyEngine` evaluates the `InterventionPlan` against hard-coded deterministic rules (e.g., attempt limits, financial thresholds, systemic degradation states).
-4. **Execution (Provider Boundary)**: The `RecoveryActionService` safely locks the case, executes the authorized action via the `RazorpayAdapter`, and captures the resulting provider reference.
-5. **Verification**: The `VerificationEngine` independently verifies incoming `payment_link.paid` (or similar) webhooks to determine actual recovery success, relying solely on provider evidence.
+1. **Ingestion & Correlation (`recoverai/ingestion/`, `recoverai/application/case_manager.py`)**:
+   Verifies inbound Razorpay webhook HMAC-SHA256 signatures over raw request bytes, normalizes payloads into `RevenueEvent` domain objects, enforces database-level deduplication, and correlates recovery failures back to existing cases via `Recovery Action {action_id}`.
+2. **Intelligence (`recoverai/intelligence/`, `recoverai/llm_gateway/`)**:
+   Extracts telemetry features, computes a deterministic baseline `RiskAssessment`, and queries `ConcreteLLMGateway` (with deterministic fallback `deterministic_1.0`) to produce a `CauseAssessment` and `InterventionPlan`. This layer has **no authority** to execute actions or modify monetary values.
+3. **Policy Trust Boundary (`recoverai/policy/engine.py`)**:
+   `PolicyEngine.evaluate()` validates every `InterventionPlan` against hard system invariants (financial sanity, terminal case check, `EXECUTION_UNKNOWN` check, duplicate active action check, action eligibility), contextual systemic degradation rules, attempt limits (`max_attempts_per_case=3`), and high-value thresholds (`high_value_threshold_inr=4000000` minor units / ₹40,000).
+4. **Execution Boundary (`recoverai/application/action_service.py`, `recoverai/integrations/razorpay/`)**:
+   `RecoveryActionService.execute_action()` is the single authoritative execution path. It re-evaluates policy, atomically claims the action (`claim_for_execution`), assigns a SHA-256 `idempotency_key`, and delegates to `RazorpayExecutionService` and `RazorpayAdapter` (strictly gated to `mode == "test"`).
+5. **Independent Verification (`recoverai/verification/engine.py`)**:
+   `VerificationEngine.reconcile_case()` processes `payment_link.paid` webhooks and verifies external reference, non-null `amount`, exact `currency`, and exact `amount_minor` equality before closing a case as `RECOVERED`.
 
 ## Data & Event Flow
 
-### Request Flow
-1. An operator or background task requests case analysis.
-2. The `CaseManager` fetches the `RecoveryCase` and its associated `Event` and `RecoveryAction` history.
-3. The history is passed to the `RevenueIntelligenceAnalyzer`.
-4. The LLM generates a proposed `ActionType`.
-5. The `PolicyEngine` authorizes or suppresses the action.
-6. The `RecoveryActionService` applies the action to the provider.
+### Case Analysis & Execution Flow
+1. A `payment.failed` webhook arrives at `POST /webhooks/razorpay/{merchant_id}` (or an operator triggers `POST /recovery-cases/{case_id}/analyze`).
+2. `RecoveryCaseManager` creates or updates the `RecoveryCase` in `PLANNING` state.
+3. `RevenueIntelligenceAnalyzer.analyze()` produces `(risk, cause, plan)` and records `LLM_RECOMMENDATION_CREATED` in `audit_events`.
+4. `PolicyEngine.evaluate()` returns a `PolicyDecision` (`APPROVE`, `ESCALATE`, `SUPPRESS`, or `DENY`).
+5. If `APPROVE` (or `ESCALATE`, which transitions the action to `ESCALATED` and optionally triggers n8n `human-approval`), `RecoveryActionService.execute_action()` runs. On `DENY` or `SUPPRESS`, the case is closed as `SUPPRESSED`; on `WAIT`, the case moves to `UNKNOWN`.
+6. When `RazorpayAdapter` creates a Payment Link, the action moves to `VERIFICATION_PENDING` and the case moves to `VERIFYING`.
 
-### Closed-Loop Webhook Flow
-1. Razorpay issues a `payment.failed` webhook.
-2. The payload is checked for a `RecoveryActionId` inside its description/metadata.
-3. If found, this is a **closed-loop failure**: a previous recovery attempt failed. The action is marked `VERIFIED_FAILURE`.
-4. The failure context is persisted.
-5. The system automatically replans (if within attempt limits).
-
-## Financial Authority Boundary
-
-The core engineering invariant is that **AI does not move money**. 
-
-Gemini generates an `InterventionPlan`. This plan is treated as untrusted input. The `PolicyEngine` evaluates the plan. If the plan proposes `CREATE_PAYMENT_LINK`, but the case exceeds `max_attempts_per_case`, the `PolicyEngine` overrides the AI and returns `SUPPRESS`.
+### Closed-Loop Failure Correlation
+1. If a customer attempts to pay a recovery Payment Link and fails, Razorpay sends a `payment.failed` webhook.
+2. `RecoveryCaseManager.create_or_update_from_event()` inspects `payload.payment.entity.description` for `"Recovery Action {action_id}"`.
+3. If matched, it marks that `RecoveryAction` as `VERIFIED_FAILURE`, appends the event to the original `RecoveryCase`, and transitions the case from `VERIFYING` back to `PLANNING` for bounded replanning—without creating a duplicate case.
 
 ## State Ownership & Persistence
 
-All state mutations occur within atomic SQLite database transactions using row-level locking to prevent race conditions during concurrent webhook deliveries. 
+State is persisted in SQLite (`recoverai.db` by default) in WAL mode with `PRAGMA foreign_keys = ON`.
+- **Aggregate Root (`RecoveryCase`)**: Tracks `status` (`OPEN` / `CLOSED`), `workflow_state` (`CaseWorkflowState`), `outcome_type`, `amount_at_risk`, and optimistic locking `version`.
+- **Mutable Attempt (`RecoveryAction`)**: Tracks `PROPOSED` → `AUTHORIZED` → `EXECUTING` → `VERIFICATION_PENDING` (or `EXECUTION_UNKNOWN`, `ESCALATED`, `CANCELLED`) → `VERIFIED_SUCCESS` / `VERIFIED_FAILURE`.
+- **Append-Only Logs**: `revenue_events` (deduplicated by `(source_type, source_event_id)`) and `audit_events` (recording actors, state transitions, and decision metadata).
 
-- `RecoveryCase`: The root aggregate. Tracks `amount_at_risk`, `status`, and `workflow_state`.
-- `Event`: Immutable append-only log of all provider interactions and system decisions.
-- `RecoveryAction`: The mutable execution attempt. Tracks the state transition from `PROPOSED` → `AUTHORIZED` → `EXECUTING` → `VERIFICATION_PENDING` → `VERIFIED_SUCCESS` (or `FAILURE`).
+## Concurrency & Execution Safety
 
-## Execution Safety Mechanisms
+- **Atomic Action Claim**: `RecoveryActionRepository.claim_for_execution()` executes a conditional SQLite `UPDATE recovery_actions SET status = 'AUTHORIZED' WHERE action_id = ? AND status IN (...)` and verifies `cur.rowcount == 1`.
+- **Idempotency Constraints**: Unique indexes on `revenue_events(source_type, source_event_id)`, `recovery_actions(idempotency_key)`, and `recovery_actions(case_id, action_type, attempt_number)`.
+- **Test Mode Enforcement**: `RazorpayAdapter` returns `FAILED_BEFORE_SEND` if `mode != "test"` and blocks live HTTP calls during `ENVIRONMENT=test` unless `ALLOW_REAL_RAZORPAY=1` is explicitly set.
 
-- **Idempotency**: Every `Event` is keyed by `(source_type, source_event_id)` to drop duplicate webhooks natively at the database level.
-- **Attempt Accounting**: Every `RecoveryAction` increments the attempt counter for its parent case.
-- **High-Value Policy**: Any case where `amount_at_risk` exceeds the `high_value_threshold` (e.g., ₹40,000) is deterministically routed to `ESCALATE` for human review, ignoring AI proposals for automated execution.
-- **Systemic Degradation**: (Design Principle) If global failure rates spike, the `PolicyEngine` can suspend aggressive automation to protect gateway health.
+## MCP & n8n Orchestration
 
-## MCP / n8n Role
-
-RecoverAI supports external interaction via the Model Context Protocol (MCP). Tools like `analyze_case` and `execute_recovery` are exposed. This allows automation platforms like n8n to orchestrate human-in-the-loop approvals for `ESCALATED` cases, while still forcing all execution through the deterministic backend constraints.
+`recoverai/mcp/server.py` registers 15 tools (`READ`, `ANALYZE`, `ACT`) exposed via `POST /mcp/execute` (protected by `require_n8n_key` and `RateLimiter`). High-value escalations and payment-recovery workflows in `workflows/n8n/` use `resume_recovery_action` after human approval, ensuring all executions still pass through `RecoveryActionService` and `PolicyEngine`.

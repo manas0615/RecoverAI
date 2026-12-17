@@ -495,7 +495,7 @@ def get_case_timeline(case_id: str):
     "/recovery-cases/{case_id}/analyze",
     dependencies=[Depends(rate_limiter), Depends(require_frontend_key)],
 )
-async def analyze_case(case_id: str):
+async def analyze_case(case_id: str, execute: bool = True):
     with container.tm.transaction() as conn:
         case_repo = RecoveryCaseRepository(conn)
         event_repo = RevenueEventRepository(conn)
@@ -666,7 +666,9 @@ async def analyze_case(case_id: str):
         )
         from recoverai.domain.policy import PolicyDecisionValue
 
-        if decision.decision in [
+        if not execute:
+            pass # Re-analysis is planning-only
+        elif decision.decision in [
             PolicyDecisionValue.APPROVE,
             PolicyDecisionValue.ESCALATE,
         ]:

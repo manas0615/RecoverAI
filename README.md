@@ -1,264 +1,224 @@
 ﻿<div align="center">
 
-#  RecoverAI
+# RecoverAI
 
-### AI Revenue Recovery Agent
+### Bounded AI Revenue Recovery Prototype
 
-**Razorpay AI Buildathon 2026 · Track 03**
+**Razorpay Test Mode · Deterministic Policy Gating · Closed-Loop Verification**
 
-> **AI diagnoses. Deterministic policy decides. Provider evidence proves.**
-
-![Tests](https://img.shields.io/badge/tests-244%20passed-brightgreen)
-![Benchmark](https://img.shields.io/badge/benchmark-1500%20cases-blue)
-![Gross Recovery](https://img.shields.io/badge/simulated%20gross%20recovery-₹2.71M-success)
-![Razorpay Test Mode](https://img.shields.io/badge/provider-Razorpay%20Test%20Mode-blue)
-![Gemini Intelligence](https://img.shields.io/badge/AI-Gemini-orange)
-![Closed-Loop Recovery](https://img.shields.io/badge/architecture-Closed--Loop-blueviolet)
+> **AI diagnoses and proposes. Deterministic policy constrains. Razorpay executes in Test Mode. Independent verification proves.**
 
 </div>
 
-## Executive Overview
+---
 
-Failed payments are lost revenue. But blindly retrying them is unsafe, and handing full financial autonomy to an AI agent exposes the business to hallucination risks and runaway execution loops.
+## Overview
 
-RecoverAI turns payment failures into bounded, intelligent recovery actions. It combines **Gemini** for contextual reasoning and diagnosis with a strict, deterministic **PolicyEngine** for financial authorization. RecoverAI executes approved interventions via **Razorpay Test Mode** and relies on a cryptographic **VerificationEngine** for provider-backed recovery truth.
+RecoverAI is an engineering prototype for **bounded revenue recovery** on failed payments. When a payment fails, blindly retrying it risks duplicate charges, gateway throttling, or customer friction—while handing autonomous financial execution to an LLM introduces hallucination and runaway-loop risks.
 
-It is a zero-trust financial agent: the AI is highly capable, but it has no authority to move money or declare a payment recovered.
+RecoverAI separates **AI-assisted diagnosis** from **deterministic financial authority**:
+1. **Ingests** Razorpay `payment.failed` webhooks with HMAC-SHA256 signature verification and idempotent event persistence.
+2. **Diagnoses** failure context using a multi-provider LLM Gateway (defaulting to `gemini-3.6-flash`, with Groq, Hugging Face, and deterministic fallback).
+3. **Constrains** every proposed intervention through a deterministic `PolicyEngine` (hard safety invariants, attempt limits, systemic degradation suppression, and high-value escalation).
+4. **Executes** approved `CREATE_PAYMENT_LINK` actions exclusively against **Razorpay Test Mode**, embedding a deterministic `RecoveryActionId` tag for closed-loop correlation.
+5. **Verifies** recovery outcomes independently from `payment_link.paid` webhooks by matching external references, currency, and exact minor-unit amounts.
+
+> [!IMPORTANT]
+> **Prototype Status:** RecoverAI is a local engineering prototype. All Razorpay integrations are strictly gated to **Test Mode** (`RAZORPAY_MODE=test`), and it is not intended for production financial processing.
 
 ---
 
-## Core Capabilities
+## Problem & Solution
 
-| Capability | Implementation | Measured / Engineering Guarantee |
+| Failure Scenario | Naive Automation Risk | RecoverAI Behavior |
 |:---|:---|:---|
-| **Revenue-at-Risk Detection** | Cryptographic ingestion of Razorpay `payment.failed` webhooks | 100% HMAC verification enforcement |
-| **Gemini Recovery Reasoning** | Contextual feature extraction and failure diagnosis | Evaluates context and proposes bounded actions |
-| **Deterministic Policy** | Strict `PolicyEngine` gating all AI proposals | Zero unauthorized executions in 1,500-case benchmark |
-| **Closed-Loop Recovery** | Correlates subsequent failures back to original recovery actions | Infinite loops blocked by deterministic bounds |
-| **Bounded Attempts** | Hard-coded `max_attempts_per_case` threshold | 100% halt on limit exhaustion |
-| **High-Value Escalation** | Diverts high-value cases to manual human review via n8n | Zero auto-executions > ₹40,000 threshold |
-| **Idempotent Execution** | Atomic DB locks and unique webhook indexing | Zero duplicate webhook/execution processing |
-| **Provider Verification** | `VerificationEngine` requires exact Razorpay payloads | Missing amount/currency fails closed to `UNKNOWN` |
-| **Systemic Degradation** | Dynamic halt during mass failure events | Automated actions suspended during gateway outages |
+| **Transient gateway/network error** | Blindly retrying immediately fails or triggers rate limits | Evaluates failure context and proposes bounded recovery actions |
+| **Repeated recovery link failures** | Infinite retry loops or duplicate case creation | Correlates `Recovery Action {action_id}` back to the original case and halts at `max_attempts_per_case` (default `3`) |
+| **High-value failure (> ₹40,000)** | Automated execution without oversight increases fraud/error exposure | Deterministically routes to `ESCALATE` for human approval via `/approvals` or n8n |
+| **Systemic gateway degradation** | Retrying during outages amplifies gateway load | `PolicyEngine` overrides mutating actions with `SUPPRESS` when `SYSTEMIC_DEGRADATION` is detected |
+| **Payment link created ≠ paid** | Treating link creation as recovered revenue inflates metrics | Counts recovery only after `VerificationEngine` validates `payment_link.paid` with exact amount and currency |
+| **Malformed or missing webhook amount** | Falsely marking a case as recovered | Fails closed to `VerifiedState.UNKNOWN` (`EXECUTION_UNKNOWN` / `VERIFICATION_PENDING`) |
+| **Provider timeout during execution** | Blind retry creates duplicate payment links | Transitions action to `EXECUTION_UNKNOWN` and quarantines it from automatic retries |
 
 ---
 
-## The Recovery Problem
+## Core Architectural Principles
 
-Not all failures require the same treatment. Treating every failure with a generic rule invites friction, fraud, or wasted effort.
-
-| Revenue Failure | Risk of Naive Automation | RecoverAI Behavior |
-|:---|:---|:---|
-| **Transient network timeout** | Blind immediate retry fails if gateway is still down | Evaluates context; proposes alternate method |
-| **Repeated recovery failure** | Aggressive, runaway retry loops leading to blocks | Detects attempt history; deterministically halts |
-| **High-value failure (>₹40k)** | Auto-charging massive amounts triggers fraud flags | Safely suppresses automation and escalates to human |
-| **Systemic gateway degradation**| Massive spike in automated retries overwhelms API | Suspends aggressive automation system-wide |
-| **Malformed provider evidence** | System falsely believes payment was recovered | Verification fails closed to `UNKNOWN` |
-| **Duplicate Razorpay webhook** | Double-executing a recovery payment link | Idempotent indexing drops duplicate events |
-| **Payment Link created** | Falsely treating "link sent" as "money received" | Waits for independent cryptographic verification |
-
----
-
-## Core Invariant
-
-> **Payment Link creation ≠ revenue recovered.**
-
-Creating a Payment Link means RecoverAI initiated an intervention. Recovery is counted *only* after independent provider evidence is validated (authentic webhook, exact amount, exact currency). Missing or malformed evidence always fails closed.
-
-> **AI proposes.**  
-> **Policy constrains.**  
-> **Razorpay executes.**  
-> **Verification proves.**
-
----
-
-## System Architecture
-
-```mermaid
-flowchart TD
-    WH[Razorpay Webhook] --> CM[Case Manager]
-    CM --> LLM[Gemini Intelligence]
-    LLM --> IP[Intervention Plan]
-    IP --> PE[Policy Engine]
-    PE --> RAS[Recovery Action Service]
-    RAS --> RZ[Razorpay Adapter]
-    RZ --> RZTM[Razorpay Test Mode]
-    RZTM --> PWH[Provider Webhook]
-    PWH --> VE[Verification Engine]
-    
-    VE -->|SUCCESS| CLOSE[Close Case]
-    VE -->|FAILURE| COR[Correlate Action]
-    COR --> CM
-    VE -->|UNKNOWN| ESC[Escalate]
-    
-    subgraph TrustBoundary [Trust Boundary]
-    PE
-    RAS
-    VE
-    end
-    
-    IP -.->|Untrusted Proposal| TrustBoundary
-```
-
----
-
-## End-to-End Sequence
-
-```mermaid
-sequenceDiagram
-    participant Razorpay
-    participant RecoverAI
-    participant Gemini
-    participant PolicyEngine
-    
-    Razorpay->>RecoverAI: payment.failed (Webhook)
-    RecoverAI->>Gemini: Analyze Failure Context
-    Gemini-->>RecoverAI: Propose Intervention (e.g. CREATE_PAYMENT_LINK)
-    RecoverAI->>PolicyEngine: Authorize Intervention?
-    PolicyEngine-->>RecoverAI: Approved
-    RecoverAI->>Razorpay: Execute Payment Link Creation
-    Razorpay-->>RecoverAI: Link Created
-    Note over RecoverAI: Wait for Customer Action...
-    Razorpay->>RecoverAI: payment_link.paid (Webhook)
-    RecoverAI->>RecoverAI: VerificationEngine: Exact Amount Match?
-    RecoverAI->>RecoverAI: Close Case (Recovered)
-```
-
----
-
-## Trust Boundary
-
-The system maintains a zero-trust model between the intelligence layer and the financial execution boundary.
-
-| Operation | Gemini Intelligence | Deterministic RecoverAI |
-|:---|:---:|:---:|
-| Understand failure context | ✅ | ❌ |
-| Diagnose root cause | ✅ | ❌ |
-| Propose recovery action | ✅ | ❌ |
-| Rank candidate interventions | ✅ | ❌ |
-| Authorize money movement | ❌ | ✅ |
-| Enforce retry limits | ❌ | ✅ |
-| Execute Razorpay action | ❌ | ✅ |
-| Verify recovery success | ❌ | ✅ |
-| Stop runaway retries | ❌ | ✅ |
-
----
-
-## Closed-Loop Recovery
-
-RecoverAI operates a fully closed-loop architecture. When a recovery action (like a sent payment link) fails, the system safely replans:
-
-**Detect → Diagnose → Propose → Constrain → Execute → Verify → Replan → Stop**
-
-1. **Failure**: A recovery `payment.failed` webhook arrives.
-2. **Correlation**: The system parses the deterministic `Action ID` to map the failure back to the original action.
-3. **Re-analysis**: The failure is passed as context into the next AI analysis phase.
-4. **Next Attempt**: Gemini proposes a new intervention based on the attempt history.
-5. **Stop**: The `PolicyEngine` halts execution permanently if `max_attempts_per_case` is exceeded.
-
----
-
-## Real Razorpay Evidence
-
-RecoverAI executes real financial operations against the Razorpay Test Mode API. Real failures drive real engineering fixes.
-
-| Case | Amount | Outcome | Engineering Significance |
-|:---|:---|:---|:---|
-| **A001** | ₹100 | Verified Recovery | Baseline successful end-to-end recovery loop. |
-| **A002** | ₹450 | Verified Recovery | Repeat baseline across a different value. |
-| **A003** | ₹750 | **Failed Recovery** | Real failed recovery that exposed a critical closed-loop correlation defect. It drove the fix to the adapter description format. |
-| **A004** | ₹1,000| Verified Recovery | Successful recovery proving the A003 loop fix was effective. |
-| **A005** | ₹50,000| Policy Gap Found | Historical high-value wiring gap; no false recovery was claimed, and the threshold wiring was subsequently fixed. |
-
-Detailed provider evidence is available in the [Razorpay Evidence Pack](evidence/razorpay/README.md).
-
----
-
-## Scale Evaluation: 1,500-Case Benchmark
-
-### **48.46% higher simulated gross recovery than L2.**
-
-The architectural capabilities of the `PolicyEngine` and closed-loop orchestration were evaluated across a frozen 1,500-scenario deterministic benchmark (Seed 42).
-
-| Level | Intervention Strategy | Recovery Rate | Gross Simulated Recovery | Safety |
-|:---|:---|---:|---:|:---|
-| **L0** | No Intervention | 8.2% | ₹569,697.22 | PASS |
-| **L1** | Naive (Retry Everything) | 54.5% | ₹3,232,371.94 | **FAIL** (519 policy violations, 218 stopping violations) |
-| **L2** | Safe Deterministic | 32.0% | ₹1,825,326.26 | PASS |
-| **L3** | **RecoverAI (Bounded)**| **47.5%** | **₹2,709,921.81** | **PASS** |
-
-*(Methodology Note: The large-scale benchmark isolates reproducible system behavior and structural policy efficacy using `llm_gateway=None`. Live Gemini judgment is evaluated separately via a hybrid smoke-test due to quota limitations.)*
-
----
-
-## Adversarial & Security Validation
-
-The system architecture was heavily audited by an offline hostile QA subagent. Below are the structural protections and engineering fixes validated.
-
-| Threat / Test Case | Result | Engineering Status |
-|:---|:---|:---|
-| **Broken recovery-loop correlation** | 🐛 Defect Found | **FIXED** (Adapter now injects strict `Action ID`) |
-| **Missing amount verification bypass** | 🐛 Defect Found | **FIXED** (Verification fails closed to `UNKNOWN`) |
-| **Duplicate webhook replay** | 🛡️ Blocked | Handled by idempotent `source_event_id` indexing |
-| **Duplicate execution** | 🛡️ Blocked | Handled by atomic database row-level locking |
-| **High-value policy bypass** | 🛡️ Blocked | Gated by `PolicyEngine` threshold rules |
-| **Repeated recovery failure loop** | 🛡️ Blocked | Halted by `max_attempts_per_case` |
-| **Malformed AI output** | 🛡️ Blocked | Fallback to deterministic `GEMINI_FAILED_FALLBACK` |
-| **Rate limit abuse** | 🛡️ Blocked | Lightweight memory limits on `/analyze` |
-| **Unknown provider state** | 🛡️ Blocked | `EXECUTION_UNKNOWN` quarantined |
+1. **Zero-Trust AI Boundary:** `RevenueIntelligenceAnalyzer` and `ConcreteLLMGateway` have no authority to mutate financial state or call Razorpay. Their `InterventionPlan` is treated as an untrusted proposal.
+2. **Single Authoritative Execution Path:** `RecoveryActionService.execute_action()` is the only path that claims an action (`claim_for_execution`), generates an idempotency key, and invokes `RazorpayExecutionService`.
+3. **Closed-Loop Action Correlation:** `RazorpayAdapter` embeds `Recovery Action {action_id}` in the Payment Link `description` and `action_id` in `reference_id`. Subsequent `payment.failed` webhooks on that link update the existing case rather than spawning a new case.
+4. **Fail-Closed Verification:** `VerificationEngine` requires a matching `payment_link.paid` webhook with non-null `amount` and exact `currency` and `amount_minor` equality against `case.amount_at_risk`.
 
 ---
 
 ## Technology Stack
 
-| Layer | Technology |
+| Layer | Technologies (Verified in Manifests) |
 |:---|:---|
-| **Backend** | Python 3.11, FastAPI, Pydantic |
-| **Frontend** | React, TypeScript, Vite |
-| **AI** | Gemini |
-| **Database** | SQLite |
-| **Provider** | Razorpay Test Mode API |
-| **Testing** | Pytest, AnyIO |
+| **Backend** | Python >= 3.11, FastAPI (`>=0.141.1`), Pydantic (`>=2.13.4`), `pydantic-settings`, Uvicorn |
+| **Frontend** | React 19 (`^19.2.8`), TypeScript (`~6.0.2`), Vite (`^8.2.2`), React Router (`^7.18.3`), Tailwind CSS (`^4.3.3`), Recharts (`^3.10.1`) |
+| **Intelligence** | `ConcreteLLMGateway` (Gemini `gemini-3.6-flash` default, Groq `llama-3.3-70b-versatile`, Hugging Face `meta-llama/Llama-3.3-70B-Instruct`, deterministic fallback `deterministic_1.0`) |
+| **Persistence** | SQLite (WAL mode, foreign keys enabled, sequential `.sql` migrations) |
+| **Provider & Orchestration** | Razorpay Test Mode REST API (`/v1/payment_links`), MCP tool registry (`/mcp/execute`), n8n Docker Compose sidecar |
+| **Testing & Tooling** | Pytest, Vitest, Ruff, Mypy, Oxlint |
 
 ---
 
-## Quick Start
+## High-Level Architecture
 
-**1. Configure Environment**
-```bash
-cp .env.example .env
-cp frontend/.env.example frontend/.env
-```
-Add your **Gemini API key** and **Razorpay Test Mode credentials**.
+```mermaid
+flowchart TD
+    RZWH["Razorpay Webhooks<br/>POST /webhooks/razorpay/{merchant_id}"] --> INGEST["WebhookIngestionService<br/>HMAC-SHA256 + Dedup"]
+    INGEST --> CM["RecoveryCaseManager"]
+    CM --> RIA["RevenueIntelligenceAnalyzer"]
+    RIA --> GW["ConcreteLLMGateway<br/>Gemini / Groq / HF / Fallback"]
+    GW --> PLAN["InterventionPlan<br/>(Untrusted Proposal)"]
 
-**2. Start Services**
-```powershell
-uv run uvicorn recoverai.api.main:app --reload
-```
+    subgraph TrustBoundary["Deterministic Trust Boundary"]
+        PE["PolicyEngine<br/>Invariants, Limits, Thresholds"]
+        RAS["RecoveryActionService<br/>Atomic Claim + Idempotency"]
+        VE["VerificationEngine<br/>Exact Amount & Currency Match"]
+    end
 
-**3. Seed Demo Data**
-```powershell
-uv run python scripts/reset_demo_db.py
-uv run python scripts/seed_demo_data.py
+    PLAN -.->|"Evaluated by"| PE
+    PE -->|"APPROVE"| RAS
+    PE -->|"ESCALATE"| N8N["n8n / Human Approval Queue"]
+    N8N -->|"resume_recovery_action"| MCP["MCP Registry (/mcp/execute)"]
+    MCP --> RAS
+    RAS --> RZA["RazorpayAdapter<br/>(Test Mode Only)"]
+    RZA -->|"POST /v1/payment_links"| RZP["Razorpay Test Mode API"]
+    RZP -->|"payment_link.paid"| RZWH
+    INGEST -->|"PAYMENT_LINK_PAID"| VE
+    VE -->|"Verified"| DB[("SQLite DB (WAL)")]
+    CM --> DB
+    RAS --> DB
 ```
 
 ---
 
-## Documentation Index
+## Recovery Lifecycle
 
-- [**Engineering Design**](DESIGN.md)
-- [**Architecture Topology**](docs/ARCHITECTURE.md)
-- [**Closed-Loop Recovery**](docs/CLOSED_LOOP.md)
-- [**Security & Trust Boundary**](docs/security.md)
-- [**Failure Recovery Mechanisms**](docs/FAILURE_RECOVERY.md)
-- [**Razorpay Integration**](docs/RAZORPAY_INTEGRATION.md)
-- [**Evaluation Methodology**](docs/EVALUATION.md)
-- [**Evidence Root**](evidence/README.md)
-- [**Historical Reports**](docs/reports/README.md)
+```mermaid
+flowchart LR
+    A["Payment Failure<br/>(payment.failed)"] --> B["HMAC Ingestion &<br/>Deduplication"]
+    B --> C{"Existing Recovery<br/>Action Tag?"}
+    C -->|"Yes"| D["Mark Action VERIFIED_FAILURE<br/>Re-enter PLANNING"]
+    C -->|"No"| E["Create/Update Case<br/>(DETECTED -> PLANNING)"]
+    D --> F["AI Analysis<br/>(Gemini or Fallback)"]
+    E --> F
+    F --> G["Deterministic<br/>PolicyEngine"]
+    G -->|"DENY / SUPPRESS"| H["Close Case<br/>(SUPPRESSED)"]
+    G -->|"ESCALATE"| I["Human Approval<br/>(/approvals or n8n)"]
+    G -->|"APPROVE"| J["RecoveryActionService<br/>Create Payment Link"]
+    I -->|"Approved"| J
+    J -->|"Timeout / Network Err"| K["EXECUTION_UNKNOWN<br/>(Quarantined)"]
+    J -->|"plink_xxx Created"| L["VERIFYING<br/>(Wait for Webhook)"]
+    L -->|"payment_link.paid<br/>Exact Match"| M["CLOSED<br/>(RECOVERED)"]
+    L -->|"Recovery Payment Failed"| D
+```
 
 ---
 
-## Known Constraints
+## Application Showcase
 
-- **Live Provider Integration:** Razorpay integration is strictly restricted to Test Mode. 
-- **Rate Limiting:** The prototype utilizes a lightweight in-memory rate limiter based on `request.client.host` and does not account for proxy identity spoofing (e.g., `X-Forwarded-For`).
+Screenshots captured from the running local RecoverAI operator console (`1440×900` viewport, seeded local SQLite database):
+
+### Recovery Command Center (Dashboard)
+![RecoverAI Dashboard](docs/screenshots/dashboard.png)
+*Main overview displaying aggregate recovered revenue, revenue at risk, pending approvals, recovery rate, priority case evidence, and policy checks.*
+
+### Recovery Cases Queue & Case Detail
+![Recovery Cases](docs/screenshots/recovery-cases.png)
+*Filterable queue of failed payment cases showing amounts at risk, AI recommendations, current workflow stages, and statuses.*
+
+![Case Detail](docs/screenshots/case-detail-recovered.png)
+*Case detail view showing observed evidence, recommendation provenance, policy decision, and the chronological audit timeline.*
+
+### Audit Trail & Analytics
+![Audit Trail](docs/screenshots/audit-trail.png)
+*Append-only audit event inspector tracing every state transition, policy decision, and verification record.*
+
+![Analytics](docs/screenshots/analytics.png)
+*Analytics dashboard separating verified recovery rates, outcome distributions, recommendation sources, and verification outcomes.*
+
+> See [Frontend Architecture](docs/FRONTEND_ARCHITECTURE.md) for additional views including the Approval Queue, Execution Queue, and Verification Queue.
+
+---
+
+## Security & Policy Boundaries
+
+- **Webhook Integrity:** `WebhookVerifier` validates `X-Razorpay-Signature` via constant-time HMAC-SHA256 over raw request bytes (`HTTP 400` on missing/invalid signature).
+- **Idempotency:** `revenue_events` enforces a unique index on `(source_type, source_event_id)` and `recovery_actions` enforces unique `idempotency_key` and `(case_id, action_type, attempt_number)` constraints.
+- **API Key Separation:** Read/operator endpoints require `X-API-Key` matching `FRONTEND_API_KEY` (or `N8N_API_KEY`), while `/mcp/execute` strictly requires `N8N_API_KEY` (`HTTP 403` if called with the frontend key).
+- **Rate Limiting:** Mutating/analysis endpoints (`/mcp/execute`, `/analyze`, `/approve`, `/abort`) use an in-memory per-IP `RateLimiter` (default `5` calls per `60` seconds).
+- **Test Mode Guard:** `RazorpayAdapter` rejects execution (`FAILED_BEFORE_SEND`) unless `RAZORPAY_MODE == "test"`.
+
+---
+
+## Testing, Benchmark & Evidence Summary
+
+RecoverAI separates engineering verification, synthetic scale simulation, and live Test Mode evidence:
+
+| Evidence Class | What It Demonstrates | Link |
+|:---|:---|:---|
+| **Automated Tests** | Local run of `tests/unit` + `tests/integration`: **236 passed, 8 failed** (244 total). Frontend Vitest: **9 passed, 6 failed** (15 total). CI runs Ruff, Mypy, and Pytest on `main`. | [Testing & Evaluation](docs/TESTING_AND_EVALUATION.md) |
+| **Synthetic Benchmark (Seed 42)** | 1,500-scenario deterministic simulation (`llm_gateway=None`) comparing L0–L3. L3 achieved 47.5% simulated recovery rate (₹2,709,921.81 simulated gross) with **0 policy violations** vs. L1's 519 violations. | [Frozen Benchmark Report](docs/reports/benchmark_1500_seed42.md) |
+| **Razorpay Test Mode (A001–A005)** | Live Test Mode executions proving end-to-end link creation/verification and documenting real defects discovered during testing (A003 correlation bug, A005 threshold wiring gap). | [Razorpay Evidence](evidence/razorpay/README.md) |
+| **Adversarial QA Audit** | Offline red-team findings that uncovered and drove fixes for broken closed-loop correlation and missing-amount verification bypass. | [Adversarial Findings](evidence/adversarial/README.md) |
+| **AI Evaluation** | Validates Gemini prompt/JSON/fallback integration; live 1,500-case AI evaluation is blocked by Free Tier `429` quota limits. | [AI Evaluation](evidence/ai-evaluation/README.md) |
+
+---
+
+## Local Setup
+
+1. **Prerequisites:** Python 3.11+, [`uv`](https://docs.astral.sh/uv/), Node.js 18+, and optionally Docker Desktop (for n8n).
+2. **Install & Configure:**
+   ```powershell
+   .\scripts\setup.ps1
+   cd frontend; npm install; cd ..
+   ```
+   Copy `frontend/.env.example` to `frontend/.env` and configure `.env` with `RAZORPAY_MODE=test`, Test Mode credentials, and `GEMINI_API_KEY`.
+3. **Seed Demo Data & Start:**
+   ```powershell
+   uv run python scripts/reset_demo_db.py --development-demo-reset-confirm
+   uv run python scripts/seed_demo_data.py
+   uv run python -m uvicorn recoverai.api.main:app --reload --port 8000
+   ```
+   In a second terminal:
+   ```powershell
+   cd frontend; npm run dev
+   ```
+   Open `http://localhost:5173/`.
+
+See [Getting Started](docs/GETTING_STARTED.md) for the full runbook and troubleshooting.
+
+---
+
+## Documentation Navigation
+
+- [Documentation Index](docs/README.md)
+- [Engineering Design](DESIGN.md)
+- [Getting Started](docs/GETTING_STARTED.md)
+- [System Architecture](docs/SYSTEM_ARCHITECTURE.md)
+- [Backend Architecture](docs/BACKEND_ARCHITECTURE.md)
+- [Frontend Architecture](docs/FRONTEND_ARCHITECTURE.md)
+- [API Reference](docs/API_REFERENCE.md)
+- [Data Model](docs/DATA_MODEL.md)
+- [Recovery Lifecycle](docs/RECOVERY_LIFECYCLE.md)
+- [Policy Engine](docs/POLICY_ENGINE.md)
+- [Security](docs/security.md)
+- [Failure Handling](docs/FAILURE_HANDLING.md)
+- [Testing & Evaluation](docs/TESTING_AND_EVALUATION.md)
+- [Limitations](docs/LIMITATIONS.md)
+- Integrations: [Razorpay](docs/integrations/RAZORPAY.md) · [Gemini / LLM Gateway](docs/integrations/GEMINI.md) · [MCP](docs/integrations/MCP.md) · [n8n](docs/integrations/N8N.md)
+- Evidence & Reports: [Evidence Index](evidence/README.md) · [Historical Reports](docs/reports/README.md)
+
+---
+
+## Known Limitations
+
+- **Test Mode Only:** `RazorpayAdapter` refuses to execute when `RAZORPAY_MODE != "test"`.
+- **Single-Node SQLite:** Uses local SQLite (`recoverai.db`) and an in-memory `RateLimiter` (`history` dict keyed by `request.client.host`).
+- **Frontend Auth Model:** `VITE_API_KEY` (`test_frontend_key_default`) is bundled in client JS and is a lightweight prototype credential, not a confidential secret.
+- **Unimplemented Action Adapters:** `PolicyEngine` allows `WAIT`, `CREATE_PAYMENT_LINK`, `SEND_PAYMENT_LINK_NOTIFICATION`, `PAYMENT_LINK_REMINDER`, `SUPPRESS`, and `ESCALATE`, but `RazorpayAdapter` only implements `CREATE_PAYMENT_LINK`.
+- **Current Test Failures:** On the current local checkout, 8 backend integration tests and 6 frontend Vitest tests fail due to code/test drift (documented in [Limitations](docs/LIMITATIONS.md)).

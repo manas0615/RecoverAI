@@ -1,37 +1,43 @@
 # RecoverAI Frontend Console
 
-The `frontend` directory contains the React SPA (Single Page Application) that serves as the operator console for RecoverAI. It provides visibility into the recovery pipeline, AI reasoning, and execution state.
+The `frontend` directory contains the React 19 SPA (Single Page Application) that serves as the operator console for RecoverAI.
 
-## Architecture
+## Architecture (Verified in `frontend/package.json`)
 
-- **Framework**: React 18
-- **Language**: TypeScript
-- **Build Tool**: Vite
-- **Styling**: Tailwind CSS / custom components
-- **Routing**: React Router
+- **Framework:** React 19 (`^19.2.8`)
+- **Language:** TypeScript (`~6.0.2`)
+- **Build Tool:** Vite (`^8.2.2`)
+- **Styling:** Tailwind CSS (`^4.3.3`)
+- **Routing:** React Router (`^7.18.3`)
+- **Charts & Icons:** Recharts (`^3.10.1`), Lucide React (`^1.35.0`)
+- **Testing & Linting:** Vitest (`^4.1.11`), Testing Library, Oxlint (`^1.79.0`)
 
 ## Key Capabilities
 
-1. **Dashboard Overview**: Aggregated analytics on recovery throughput, systemic degradation status, and policy intervention metrics.
-2. **Case Management**: Real-time queue of `payment.failed` cases requiring analysis.
-3. **Recovery Journey Timeline**: A visual audit trail for a specific case, displaying every `Event` from initial ingestion to final verification.
-4. **Analysis & Execution**: Interface to trigger the `RevenueIntelligenceAnalyzer` and review the LLM's `InterventionPlan` before the `PolicyEngine` authorizes execution.
-5. **Human Approval Queue**: High-value cases (`> ₹40k`) routed by the policy engine to `ESCALATE` appear here for manual override.
+1. **Overview Dashboard (`/`):** Aggregate recovered revenue, revenue at risk, pending approvals, recovery rate, and priority case evidence.
+2. **Recovery Cases (`/cases`, `/cases/:id`):** Filterable queue of `payment.failed` cases, observed evidence, AI recommendation provenance, policy decisions, and chronological audit timeline.
+3. **Human Approval Queue (`/approvals`):** High-value cases (`> ₹40,000`) and policy-escalated actions awaiting operator approval or abort.
+4. **Execution & Verification Queues (`/execution`, `/verification`):** Monitoring for active provider requests and pending `payment_link.paid` verifications.
+5. **Audit & Analytics (`/audit`, `/analytics`):** Append-only audit event inspector and recovery/verification analytics.
 
 ## API Integration
 
-The frontend communicates with the FastAPI backend over REST. 
-- Base URL is determined by the `.env` configuration (default: `http://localhost:8000/api`).
-- API requests require passing the `x-api-key` header to penetrate the prototype backend security perimeter.
+- In development, `frontend/vite.config.ts` proxies `/api/*` requests to `http://127.0.0.1:8000/*` (stripping the `/api` prefix).
+- Requests attach `X-API-Key` from `VITE_API_KEY` (default `test_frontend_key_default`), which must match `FRONTEND_API_KEY` in the root `.env`.
 
 ## Quick Start
 
-```bash
-# Install dependencies
+```powershell
 npm install
-
-# Start development server
 npm run dev
 ```
 
-*Note: Ensure the backend is running and the database is seeded for local development.*
+*Ensure the FastAPI backend is running on port `8000` and the SQLite database is seeded.*
+
+## Tests
+
+```powershell
+npx vitest run
+```
+
+*(Note: On the current checkout, 9 tests pass and 6 tests fail in `CoreJourney.test.tsx` and `FixtureStates.test.tsx` due to mock/router setup drift; see [Limitations](../docs/LIMITATIONS.md).)*

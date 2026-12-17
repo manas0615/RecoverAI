@@ -3,33 +3,29 @@
 This directory documents the results of an offline, hostile QA audit performed against the RecoverAI repository to validate the integrity of its trust boundaries.
 
 ## Test Scope
-
-The red-team validation focused exclusively on testing the resilience of the deterministic constraints:
 - API payload manipulation
 - Provider webhook spoofing
 - Race conditions / concurrency
-- AI hallucination handling
+- AI hallucination and malformed output handling
 
 ## Critical Engineering Findings
 
-The audit discovered two genuine structural defects in the prototype implementation. They have been permanently fixed and are now enforced via regression testing.
+The audit discovered two structural defects in the prototype implementation, both of which were patched and covered by regression tests:
 
 ### 1. Broken Recovery-Loop Correlation
-- **Threat Vector**: If the closed-loop tracking breaks, the system will sprout infinite retries because the `PolicyEngine` cannot track attempt history properly.
-- **Defect Found**: The Razorpay adapter was injecting a generic `"Recovery Payment for case {case_id}"` into the payment link description, instead of the strict `RecoveryActionId`. The parser could not correlate subsequent failures.
-- **Fix Applied**: The `RazorpayAdapter` now strictly injects `"Recovery Action {action_id}"`. The `CaseManager` correctly parses this deterministic tag to map failures back to the originating action.
-- **Regression Status**: `test_recovery_loop.py` enforces this correlation mechanism.
+- **Threat Vector:** If closed-loop tracking breaks, `PolicyEngine` cannot track attempt history accurately across failed recovery links.
+- **Defect Found:** The Razorpay adapter was not injecting the strict `Recovery Action {action_id}` tag into the payment link `description`.
+- **Fix Applied:** `RazorpayAdapter` now injects `"Recovery Action {action_id}"` in `description`, and `RecoveryCaseManager` parses it to map failures back to the originating `RecoveryAction`.
+- **Regression Status:** Covered by `tests/integration/test_recovery_loop.py`.
 
 ### 2. Missing Amount Verification Bypass
-- **Threat Vector**: A malformed webhook could spoof a successful recovery by omitting the `amount` metadata, bypassing the strict value-matching logic.
-- **Defect Found**: The `VerificationEngine` lacked a null-check for the `amount` dictionary in incoming payloads. When missing, the check was skipped, defaulting to `VERIFIED_SUCCESS`.
-- **Fix Applied**: `_verify_payment_link` now fails closed. If `amount` or `currency` is missing from the payload, it strictly returns `VERIFIED_UNKNOWN`.
-- **Regression Status**: `test_engine.py` enforces closed-failure for malformed evidence.
+- **Threat Vector:** A malformed webhook lacking `amount` metadata could bypass value-matching logic.
+- **Defect Found:** `VerificationEngine._verify_payment_link` lacked a null-check for `matching_event.amount`.
+- **Fix Applied:** `_verify_payment_link` now fails closed: if `amount` is missing or `currency`/`amount_minor` mismatches `case.amount_at_risk`, it returns `VerifiedState.UNKNOWN`.
+- **Regression Status:** Covered by `tests/unit/verification/test_engine.py`.
 
 ## Validated Protections
-
-The audit also verified that the following protections function flawlessly:
-- **Duplicate Webhook Delivery**: Blocked natively via SQLite `UNIQUE` constraints on `source_event_id`.
-- **Concurrent Double-Execution**: Blocked via atomic row-level locking on the `RecoveryAction` table.
-- **High-Value Policy Bypass**: Blocked by the `PolicyEngine` refusing to authorize automated actions above threshold.
-- **Malformed AI Output**: Handled gracefully. Pydantic parser catches invalid JSON schemas and falls back to deterministic rules.
+- **Duplicate Webhook Delivery:** Blocked via SQLite unique index `idx_revenue_events_source` on `(source_type, source_event_id)`.
+- **Concurrent Double-Execution:** Blocked via conditional SQLite `UPDATE` in `RecoveryActionRepository.claim_for_execution()`.
+- **High-Value Policy Bypass:** Blocked by `PolicyEngine` `HIGH_VALUE_ACTION` escalation rule.
+- **Malformed AI Output:** Caught by JSON/Pydantic validation in `ConcreteLLMGateway`, falling back to `deterministic_1.0`.

@@ -1,36 +1,35 @@
-# Security & Trust Boundary Architecture
+# Security & Trust Boundaries
 
-RecoverAI is engineered on a zero-trust model. The system operates under the assumption that AI outputs may be hallucinated, network providers may replay messages, and API limits may be abused.
+RecoverAI is engineered around a zero-trust boundary between untrusted AI reasoning and deterministic financial execution. Because it is a prototype, this document specifies both implemented controls and their actual boundaries.
 
-## 1. Cryptographic Ingestion
-**Webhook HMAC:** All inbound webhooks to `/api/webhooks/razorpay` are cryptographically verified by the `RazorpaySignatureValidator`. It computes an HMAC-SHA256 signature using the raw request body and the secret, comparing it against the `X-Razorpay-Signature` header. Unsigned or invalid requests are instantly rejected (HTTP 400).
+---
+
+## 1. Webhook Cryptographic Ingestion
+- **Endpoint:** `POST /webhooks/razorpay/{merchant_id}`
+- **Implementation:** `WebhookVerifier` (`recoverai/ingestion/razorpay/signature.py`) computes HMAC-SHA256 over the raw request body using `RAZORPAY_WEBHOOK_SECRET` and compares against `X-Razorpay-Signature` with `hmac.compare_digest`.
+- **Failure Behavior:** Missing or invalid signatures raise `InvalidWebhookSignature` (`EventIngestionError`), returning `HTTP 400`.
 
 ## 2. Idempotency & Replay Protection
-**Webhook Deduplication:** The `EventRepository` enforces a strict SQLite `UNIQUE` constraint on `(source_type, source_event_id)`. If Razorpay replays a webhook, the database natively rejects it, preventing the `CaseManager` from double-processing.
+- **Webhook Deduplication:** `revenue_events` enforces `CREATE UNIQUE INDEX idx_revenue_events_source ON revenue_events(source_type, source_event_id) WHERE source_event_id IS NOT NULL`. Replayed webhooks raise `DuplicateEntityError` → `DuplicateWebhookEvent` and are acknowledged with `{"status": "duplicate"}`.
+- **Action Uniqueness:** `recovery_actions` enforces unique indexes on `idempotency_key` (SHA-256 of `action_id`) and `(case_id, action_type, attempt_number)`.
 
 ## 3. Financial Execution Barrier
-**Deterministic Policy Authority:** The `PolicyEngine` is the sole authority for financial execution. Gemini's `InterventionPlan` is merely a proposal. If Gemini proposes `CREATE_PAYMENT_LINK`, the `PolicyEngine` evaluates the proposal against the case's current state.
-
-**High-Value Threshold:** Implemented in `PolicyEngine`. Cases exceeding `high_value_threshold` (default ₹40,000) are deterministically routed to `ESCALATE` for human review via n8n. The AI cannot bypass this.
-
-**Attempt Limits:** Implemented in `PolicyEngine`. Retries are strictly bounded by `max_attempts_per_case`.
-
-**Atomic Execution Claim:** The `RecoveryActionService` utilizes row-level locking during the state transition from `AUTHORIZED` to `EXECUTING` to prevent a race condition where a concurrent request might double-execute an action.
+- **Deterministic Policy:** `PolicyEngine.evaluate()` validates every `InterventionPlan` before execution and is re-evaluated inside `RecoveryActionService.execute_action()`.
+- **High-Value Escalation:** `HIGH_VALUE_THRESHOLD_INR` (default `40000_00` minor units / ₹40,000) routes mutating actions to `ESCALATE` (`HIGH_VALUE_ACTION`).
+- **Attempt Bounds:** `max_attempts_per_case=3` suppresses further mutating actions (`SUPPRESS`: `ATTEMPT_LIMIT_REACHED`).
+- **Atomic Execution Claim:** `RecoveryActionRepository.claim_for_execution()` executes a conditional SQLite `UPDATE` (`WHERE action_id = ? AND status IN ('PROPOSED', 'ESCALATED')`) and checks `cur.rowcount == 1` to prevent concurrent double-execution.
 
 ## 4. Verification Integrity
-**Exact Evidence Matching:** The `VerificationEngine` requires exact payloads. A payment is not "recovered" simply because a webhook arrived. The engine verifies that the `amount_minor` and `currency` in the webhook perfectly match the case's `amount_at_risk`. 
+- **Exact Evidence Matching:** `VerificationEngine._verify_payment_link()` requires a `PAYMENT_LINK_PAID` event with non-null `amount` and exact `currency` and `amount_minor` match against `case.amount_at_risk`.
+- **Fail-Closed Behavior:** Missing `amount`, currency mismatch, or amount mismatch produces `VerifiedState.UNKNOWN`, leaving the action in `VERIFICATION_PENDING` or `EXECUTION_UNKNOWN`.
 
-**Missing Block Defense:** If a malformed webhook arrives lacking the `amount` block entirely, the `VerificationEngine` fails closed to `EXECUTION_UNKNOWN`.
+## 5. API Authentication & Rate Limiting
+- **Key Separation (`recoverai/api/security.py`):**
+  - `require_frontend_key`: Validates `X-API-Key` against `FRONTEND_API_KEY` or `N8N_API_KEY`.
+  - `require_n8n_key` (on `POST /mcp/execute`): Strictly requires `N8N_API_KEY` (`HTTP 403` if `FRONTEND_API_KEY` is supplied).
+- **Rate Limiting (`RateLimiter` in `recoverai/api/main.py`):** Protects `/mcp/execute`, `/recovery-cases/{case_id}/analyze`, `/approve`, and `/abort` with an in-memory per-IP window (`RATE_LIMIT_CALLS=5` per `60` seconds).
 
-## 5. Resilience Controls
-**Systemic Degradation:** (Architectural Capability) High regional failure rates can dynamically trigger systemic degradation rules in the `PolicyEngine`, suppressing aggressive automated actions to prevent overwhelming the gateway.
-
-**EXECUTION_UNKNOWN Quarantine:** Actions left in an ambiguous state due to a Razorpay API timeout are safely transitioned to `EXECUTION_UNKNOWN`. They require explicit manual reconciliation and cannot be automatically retried.
-
-**LLM Failure / Fallback:** If Gemini is unavailable, hits a `429 Quota Exceeded`, or returns invalid JSON schema, the `ConcreteLLMGateway` and `Analyzer` safely catch the exception and return the deterministic `GEMINI_FAILED_FALLBACK` plan.
-
-## 6. Access Boundaries
-- **Frontend vs n8n Credentials:** Internal API routes are protected by a prototype API key (`api_key` header). The n8n approval webhooks require a separate `n8n_api_key`.
-- **Rate Limiting:** The `/analyze` endpoint employs a lightweight, prototype in-memory rate limiter based on `request.client.host`. *(Note: As a prototype, it does not currently account for `X-Forwarded-For` spoofing).*
-- **Provider Isolation:** Razorpay execution is strictly isolated to Test Mode. Tests mock the adapter to ensure the production database is never mutated by the test harness.
-- **Secret Handling:** All secrets (`RAZORPAY_KEY_SECRET`, `GEMINI_API_KEY`) reside purely server-side via environment variables and are never leaked to the React frontend.
+## 6. Test Mode Isolation & Secret Handling
+- **Razorpay Test Mode:** `RazorpayAdapter.execute_payment_link()` returns `FAILED_BEFORE_SEND` if `config.mode != "test"`. During `ENVIRONMENT=test`, live HTTP requests are blocked unless `ALLOW_REAL_RAZORPAY=1` is set.
+- **Secrets:** `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `HF_TOKEN`, and `N8N_API_KEY` remain server-side in `.env`.
+- **Prototype Boundary:** `VITE_API_KEY` (`test_frontend_key_default`) is bundled into the frontend client and is observable in the browser; it is a lightweight prototype credential, not a production auth system. Similarly, the in-memory `RateLimiter` does not persist across restarts or parse `X-Forwarded-For`.
