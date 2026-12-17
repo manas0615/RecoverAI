@@ -222,3 +222,11 @@ See [Getting Started](docs/GETTING_STARTED.md) for the full runbook and troubles
 - **Frontend Auth Model:** `VITE_API_KEY` (`test_frontend_key_default`) is bundled in client JS and is a lightweight prototype credential, not a confidential secret.
 - **Unimplemented Action Adapters:** `PolicyEngine` allows `WAIT`, `CREATE_PAYMENT_LINK`, `SEND_PAYMENT_LINK_NOTIFICATION`, `PAYMENT_LINK_REMINDER`, `SUPPRESS`, and `ESCALATE`, but `RazorpayAdapter` only implements `CREATE_PAYMENT_LINK`.
 - **Current Test Failures:** On the current local checkout, 8 backend integration tests and 6 frontend Vitest tests fail due to code/test drift (documented in [Limitations](docs/LIMITATIONS.md)).
+
+---
+
+## License
+
+RecoverAI's original project code and documentation are released under the [MIT License](LICENSE).
+
+Third-party dependencies, libraries, fonts, and external assets remain subject to their respective licenses and copyright notices.
